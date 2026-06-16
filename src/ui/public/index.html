@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>queue-bull Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@6.5.0/css/all.min.css" />
+  <script src="/config.js"></script>
+  <style>
+    :root { --accent: #f97316; }
+    body  { font-family: 'Inter', system-ui, sans-serif; }
+    .status-waiting   { @apply bg-yellow-100  text-yellow-800;  }
+    .status-active    { @apply bg-blue-100    text-blue-800;    }
+    .status-completed { @apply bg-green-100   text-green-800;   }
+    .status-failed    { @apply bg-red-100     text-red-800;     }
+    .status-delayed   { @apply bg-purple-100  text-purple-800;  }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+    }
+
+    .tab-active {
+      border-bottom: 2px solid var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .spinner {
+      border: 3px solid #e5e7eb;
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      width: 24px; height: 24px;
+      animation: spin 0.7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    pre { background: #1e293b; color: #e2e8f0; border-radius: 8px;
+          padding: 12px; overflow-x: auto; font-size: 0.78rem; }
+  </style>
+</head>
+<body class="bg-gray-50 min-h-screen text-gray-900">
+
+<!-- ── Top nav ─────────────────────────────────────────────────────────────── -->
+<header class="bg-white border-b border-gray-200 px-6 py-4 flex items-center gap-4 shadow-sm">
+  <span class="text-2xl">🐂</span>
+  <span class="font-bold text-lg tracking-tight">queue-bull</span>
+  <span class="text-gray-400 text-sm">Dashboard</span>
+  <div class="ml-auto flex items-center gap-3">
+    <span id="refresh-indicator" class="text-xs text-gray-400"></span>
+    <button onclick="App.refresh()" title="Refresh"
+      class="px-3 py-1.5 rounded-lg bg-orange-50 text-orange-600 hover:bg-orange-100 text-sm font-medium transition">
+      <i class="fas fa-rotate-right mr-1"></i>Refresh
+    </button>
+  </div>
+</header>
+
+<!-- ── Main layout ──────────────────────────────────────────────────────────── -->
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <!-- Queue selector tabs -->
+  <nav id="queue-tabs" class="flex gap-2 mb-6 border-b border-gray-200 overflow-x-auto pb-1"></nav>
+
+  <!-- Stats row -->
+  <section id="stats-row" class="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-6"></section>
+
+  <!-- Queue controls -->
+  <div class="flex flex-wrap gap-2 mb-4" id="queue-controls"></div>
+
+  <!-- Job status tabs -->
+  <div class="flex gap-4 border-b border-gray-200 mb-4 overflow-x-auto" id="status-tabs"></div>
+
+  <!-- Jobs table -->
+  <div id="jobs-container" class="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+    <div id="jobs-loading" class="flex justify-center items-center py-16">
+      <div class="spinner"></div>
+    </div>
+    <div id="jobs-table" class="hidden"></div>
+    <div id="jobs-empty" class="hidden text-center py-16 text-gray-400">
+      <i class="fas fa-inbox text-4xl mb-3 block"></i>
+      No jobs in this state
+    </div>
+  </div>
+
+  <!-- Pagination -->
+  <div id="pagination" class="flex justify-between items-center mt-4 text-sm text-gray-500"></div>
+
+</main>
+
+<!-- ── Job detail modal ─────────────────────────────────────────────────────── -->
+<div id="modal-overlay" class="fixed inset-0 bg-black/50 z-50 hidden flex items-center justify-center p-4">
+  <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto">
+    <div class="flex items-center justify-between p-5 border-b border-gray-200">
+      <h2 class="font-bold text-lg" id="modal-title">Job Detail</h2>
+      <button onclick="App.closeModal()" class="text-gray-400 hover:text-gray-600">
+        <i class="fas fa-times text-xl"></i>
+      </button>
+    </div>
+    <div id="modal-body" class="p-5 space-y-4"></div>
+  </div>
+</div>
+
+<!-- ── Toast notifications ──────────────────────────────────────────────────── -->
+<div id="toast-container" class="fixed bottom-4 right-4 z-50 space-y-2"></div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────────────
+// App state
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CFG = window.__QB_CONFIG__ || { basePath: '', refreshInterval: 5000, queues: [] };
+const API = `${CFG.basePath}/api`;
+
+const State = {
+  queues: [],
+  activeQueue: null,
+  activeStatus: 'waiting',
+  pageStart: 0,
+  pageSize: 25,
+  refreshTimer: null,
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// App controller
+// ─────────────────────────────────────────────────────────────────────────────
+
+const App = {
+  async init() {
+    await this.refresh();
+    this.startAutoRefresh();
+  },
+
+  async refresh() {
+    try {
+      const resp = await fetch(`${API}/queues`);
+      State.queues = await resp.json();
+      if (!State.activeQueue && State.queues.length > 0) {
+        State.activeQueue = State.queues[0].name;
+      }
+      this.render();
+      this.updateRefreshIndicator();
+    } catch (e) {
+      toast('Failed to fetch queue data', 'error');
+    }
+  },
+
+  async loadJobs() {
+    const jl = document.getElementById('jobs-loading');
+    const jt = document.getElementById('jobs-table');
+    const je = document.getElementById('jobs-empty');
+    jl.classList.remove('hidden'); jt.classList.add('hidden'); je.classList.add('hidden');
+
+    try {
+      const url = `${API}/queues/${State.activeQueue}/jobs` +
+        `?status=${State.activeStatus}&start=${State.pageStart}&end=${State.pageStart + State.pageSize}`;
+      const resp = await fetch(url);
+      const { jobs, counts } = await resp.json();
+
+      jl.classList.add('hidden');
+
+      if (jobs.length === 0) { je.classList.remove('hidden'); return; }
+
+      jt.classList.remove('hidden');
+      jt.innerHTML = renderJobsTable(jobs);
+      this.renderPagination(counts[State.activeStatus] || 0);
+    } catch (e) {
+      jl.classList.add('hidden');
+      toast('Failed to load jobs', 'error');
+    }
+  },
+
+  render() {
+    this.renderQueueTabs();
+    this.renderStats();
+    this.renderQueueControls();
+    this.renderStatusTabs();
+    this.loadJobs();
+  },
+
+  renderQueueTabs() {
+    const container = document.getElementById('queue-tabs');
+    container.innerHTML = State.queues.map(q => `
+      <button onclick="App.selectQueue('${q.name}')"
+        class="px-4 py-2 text-sm font-medium transition whitespace-nowrap ${State.activeQueue === q.name ? 'tab-active' : 'text-gray-500 hover:text-gray-700'}">
+        ${q.name}
+        ${q.paused ? '<i class="fas fa-pause-circle text-yellow-400 ml-1"></i>' : ''}
+      </button>
+    `).join('');
+  },
+
+  renderStats() {
+    const q = State.queues.find(q => q.name === State.activeQueue);
+    if (!q) return;
+    const counts = q.counts || {};
+    const stats = [
+      { label: 'Waiting',   val: counts.waiting   || 0, color: 'yellow', icon: 'clock' },
+      { label: 'Active',    val: counts.active    || 0, color: 'blue',   icon: 'bolt' },
+      { label: 'Completed', val: counts.completed || 0, color: 'green',  icon: 'check-circle' },
+      { label: 'Failed',    val: counts.failed    || 0, color: 'red',    icon: 'exclamation-circle' },
+      { label: 'Delayed',   val: counts.delayed   || 0, color: 'purple', icon: 'hourglass-half' },
+    ];
+    document.getElementById('stats-row').innerHTML = stats.map(s => `
+      <div class="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+        <div class="flex items-center gap-2 text-${s.color}-500 mb-1">
+          <i class="fas fa-${s.icon}"></i>
+          <span class="text-xs font-semibold uppercase tracking-wide">${s.label}</span>
+        </div>
+        <div class="text-3xl font-bold text-gray-900">${s.val.toLocaleString()}</div>
+      </div>
+    `).join('');
+  },
+
+  renderQueueControls() {
+    const q = State.queues.find(q => q.name === State.activeQueue);
+    if (!q) return;
+    document.getElementById('queue-controls').innerHTML = `
+      ${q.paused
+        ? `<button onclick="App.resumeQueue()" class="btn-sm bg-green-500 text-white hover:bg-green-600">
+              <i class="fas fa-play mr-1"></i>Resume Queue</button>`
+        : `<button onclick="App.pauseQueue()" class="btn-sm bg-yellow-400 text-white hover:bg-yellow-500">
+              <i class="fas fa-pause mr-1"></i>Pause Queue</button>`
+      }
+      <button onclick="App.cleanQueue('completed')" class="btn-sm bg-gray-100 text-gray-700 hover:bg-gray-200">
+        <i class="fas fa-broom mr-1"></i>Clean Completed</button>
+      <button onclick="App.cleanQueue('failed')" class="btn-sm bg-red-50 text-red-600 hover:bg-red-100">
+        <i class="fas fa-trash mr-1"></i>Clean Failed</button>
+      <button onclick="App.retryAllFailed()" class="btn-sm bg-orange-50 text-orange-600 hover:bg-orange-100">
+        <i class="fas fa-rotate-right mr-1"></i>Retry All Failed</button>
+    `;
+  },
+
+  renderStatusTabs() {
+    const tabs = ['waiting','active','completed','failed','delayed'];
+    const q = State.queues.find(q => q.name === State.activeQueue);
+    const counts = q?.counts || {};
+    document.getElementById('status-tabs').innerHTML = tabs.map(s => `
+      <button onclick="App.selectStatus('${s}')"
+        class="px-4 py-2 text-sm font-medium transition whitespace-nowrap ${State.activeStatus === s ? 'tab-active' : 'text-gray-500 hover:text-gray-700'}">
+        ${s.charAt(0).toUpperCase() + s.slice(1)}
+        <span class="ml-1 badge status-${s}">${counts[s] || 0}</span>
+      </button>
+    `).join('');
+  },
+
+  renderPagination(total) {
+    const pag = document.getElementById('pagination');
+    const from = State.pageStart + 1;
+    const to   = Math.min(State.pageStart + State.pageSize, total);
+    pag.innerHTML = `
+      <span>${from}–${to} of ${total.toLocaleString()}</span>
+      <div class="flex gap-2">
+        ${State.pageStart > 0
+          ? `<button onclick="App.prevPage()" class="btn-sm bg-white border border-gray-300 text-gray-700 hover:bg-gray-50">
+               <i class="fas fa-chevron-left mr-1"></i>Prev</button>`
+          : ''}
+        ${to < total
+          ? `<button onclick="App.nextPage()" class="btn-sm bg-white border border-gray-300 text-gray-700 hover:bg-gray-50">
+               Next<i class="fas fa-chevron-right ml-1"></i></button>`
+          : ''}
+      </div>
+    `;
+  },
+
+  selectQueue(name) { State.activeQueue = name; State.pageStart = 0; this.render(); },
+  selectStatus(s)   { State.activeStatus = s; State.pageStart = 0; this.render(); },
+  nextPage()        { State.pageStart += State.pageSize; this.loadJobs(); },
+  prevPage()        { State.pageStart = Math.max(0, State.pageStart - State.pageSize); this.loadJobs(); },
+
+  async pauseQueue() {
+    await apiPost(`${API}/queues/${State.activeQueue}/pause`);
+    toast(`Queue "${State.activeQueue}" paused`, 'info');
+    await this.refresh();
+  },
+
+  async resumeQueue() {
+    await apiPost(`${API}/queues/${State.activeQueue}/resume`);
+    toast(`Queue "${State.activeQueue}" resumed`, 'success');
+    await this.refresh();
+  },
+
+  async cleanQueue(status) {
+    if (!confirm(`Remove all ${status} jobs older than 0ms?`)) return;
+    const res = await apiPost(`${API}/queues/${State.activeQueue}/clean`, { status, grace: 0, limit: 10000 });
+    toast(`Removed ${res.removed} ${status} jobs`, 'success');
+    await this.refresh();
+  },
+
+  async retryAllFailed() {
+    const res = await apiPost(`${API}/queues/${State.activeQueue}/retry-all-failed`);
+    toast(`Re-queued ${res.retried} failed jobs`, 'success');
+    await this.refresh();
+  },
+
+  async retryJob(jobId) {
+    await apiPost(`${API}/queues/${State.activeQueue}/jobs/${jobId}/retry`);
+    toast('Job re-queued', 'success');
+    await this.refresh();
+  },
+
+  async deleteJob(jobId) {
+    if (!confirm('Permanently delete this job?')) return;
+    await apiDelete(`${API}/queues/${State.activeQueue}/jobs/${jobId}`);
+    toast('Job deleted', 'info');
+    this.closeModal();
+    await this.refresh();
+  },
+
+  async showJobDetail(jobId) {
+    const resp = await fetch(`${API}/queues/${State.activeQueue}/jobs/${jobId}`);
+    const job  = await resp.json();
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-title').textContent = `Job: ${job.name} (${job.id.slice(0,8)}…)`;
+    document.getElementById('modal-body').innerHTML = renderJobDetail(job);
+    overlay.classList.remove('hidden');
+    overlay.classList.add('flex');
+  },
+
+  closeModal() {
+    const overlay = document.getElementById('modal-overlay');
+    overlay.classList.add('hidden');
+    overlay.classList.remove('flex');
+  },
+
+  startAutoRefresh() {
+    if (State.refreshTimer) clearInterval(State.refreshTimer);
+    State.refreshTimer = setInterval(() => this.refresh(), CFG.refreshInterval);
+  },
+
+  updateRefreshIndicator() {
+    document.getElementById('refresh-indicator').textContent =
+      `Auto-refresh: ${CFG.refreshInterval / 1000}s · ${new Date().toLocaleTimeString()}`;
+  },
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Render helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+function renderJobsTable(jobs) {
+  return `
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="bg-gray-50 border-b border-gray-200 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
+          <th class="px-4 py-3">ID</th>
+          <th class="px-4 py-3">Name</th>
+          <th class="px-4 py-3">Status</th>
+          <th class="px-4 py-3">Attempts</th>
+          <th class="px-4 py-3">Priority</th>
+          <th class="px-4 py-3">Created</th>
+          <th class="px-4 py-3">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${jobs.map(j => `
+          <tr class="border-b border-gray-100 hover:bg-gray-50 cursor-pointer transition"
+              onclick="App.showJobDetail('${j.id}')">
+            <td class="px-4 py-3 font-mono text-xs text-gray-400">${j.id.slice(0,8)}…</td>
+            <td class="px-4 py-3 font-medium text-gray-800">${esc(j.name)}</td>
+            <td class="px-4 py-3">
+              <span class="badge status-${j.status}">${j.status}</span>
+            </td>
+            <td class="px-4 py-3 text-center">
+              ${j.attempts}/${j.maxAttempts}
+            </td>
+            <td class="px-4 py-3 text-center">${j.priority}</td>
+            <td class="px-4 py-3 text-gray-500 text-xs">${fmtDate(j.createdAt)}</td>
+            <td class="px-4 py-3 flex gap-2" onclick="event.stopPropagation()">
+              ${j.status === 'failed' ? `
+                <button onclick="App.retryJob('${j.id}')" title="Retry"
+                  class="text-orange-500 hover:text-orange-700 text-xs">
+                  <i class="fas fa-rotate-right"></i>
+                </button>` : ''}
+              <button onclick="App.deleteJob('${j.id}')" title="Delete"
+                class="text-red-400 hover:text-red-600 text-xs">
+                <i class="fas fa-trash"></i>
+              </button>
+            </td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderJobDetail(job) {
+  return `
+    <div class="grid grid-cols-2 gap-3 text-sm">
+      <div><span class="label">Queue</span><span class="val">${esc(job.queueName)}</span></div>
+      <div><span class="label">Name</span><span class="val">${esc(job.name)}</span></div>
+      <div><span class="label">Status</span>
+        <span class="badge status-${job.status}">${job.status}</span></div>
+      <div><span class="label">Attempts</span><span class="val">${job.attempts}/${job.maxAttempts}</span></div>
+      <div><span class="label">Priority</span><span class="val">${job.priority}</span></div>
+      <div><span class="label">Retry Strategy</span><span class="val">${job.retryStrategy}</span></div>
+      <div><span class="label">Created</span><span class="val">${fmtDate(job.createdAt)}</span></div>
+      ${job.completedAt ? `<div><span class="label">Completed</span><span class="val">${fmtDate(job.completedAt)}</span></div>` : ''}
+      ${job.failedAt ? `<div><span class="label">Failed At</span><span class="val">${fmtDate(job.failedAt)}</span></div>` : ''}
+    </div>
+
+    <div>
+      <p class="label mb-1">Payload</p>
+      <pre>${esc(JSON.stringify(job.data, null, 2))}</pre>
+    </div>
+
+    ${job.result ? `<div><p class="label mb-1">Result</p><pre>${esc(JSON.stringify(job.result, null, 2))}</pre></div>` : ''}
+
+    ${job.lastError ? `
+      <div>
+        <p class="label mb-1 text-red-500">Error</p>
+        <pre class="!bg-red-950 !text-red-200">${esc(job.lastError)}</pre>
+        ${job.errorStack ? `<pre class="!bg-red-950 !text-red-300 text-xs mt-1">${esc(job.errorStack)}</pre>` : ''}
+      </div>` : ''}
+
+    ${job.events?.length ? `
+      <div>
+        <p class="label mb-2">Audit Trail (${job.events.length} events)</p>
+        <div class="space-y-1 max-h-48 overflow-y-auto">
+          ${job.events.map(e => `
+            <div class="flex gap-3 text-xs text-gray-500 border-b border-gray-100 pb-1">
+              <span class="font-mono w-20 shrink-0">${new Date(e.timestamp).toLocaleTimeString()}</span>
+              <span class="font-semibold text-gray-700 w-20 shrink-0">${esc(e.event_type)}</span>
+              <span class="text-gray-400">${e.payload ? esc(e.payload) : '—'}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>` : ''}
+
+    <div class="flex gap-2 pt-2 border-t border-gray-100">
+      ${job.status === 'failed' ? `
+        <button onclick="App.retryJob('${job.id}')"
+          class="btn bg-orange-500 text-white hover:bg-orange-600">
+          <i class="fas fa-rotate-right mr-1"></i>Retry Job
+        </button>` : ''}
+      <button onclick="App.deleteJob('${job.id}')"
+        class="btn bg-red-50 text-red-600 hover:bg-red-100">
+        <i class="fas fa-trash mr-1"></i>Delete Job
+      </button>
+      <button onclick="App.closeModal()" class="btn bg-gray-100 text-gray-700 hover:bg-gray-200 ml-auto">
+        Close
+      </button>
+    </div>
+  `;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function apiPost(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return r.json();
+}
+
+async function apiDelete(url) {
+  await fetch(url, { method: 'DELETE' });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Toast
+// ─────────────────────────────────────────────────────────────────────────────
+
+function toast(msg, type = 'info') {
+  const colors = { success: 'bg-green-500', error: 'bg-red-500', info: 'bg-blue-500', warning: 'bg-yellow-500' };
+  const el = document.createElement('div');
+  el.className = `${colors[type]} text-white text-sm font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 transition`;
+  el.innerHTML = `<i class="fas fa-${type === 'error' ? 'exclamation-circle' : type === 'success' ? 'check-circle' : 'info-circle'}"></i>${msg}`;
+  document.getElementById('toast-container').appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Utils
+// ─────────────────────────────────────────────────────────────────────────────
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString(undefined, {
+    month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit',
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tailwind extra classes (injected so the scanner picks them up)
+// ─────────────────────────────────────────────────────────────────────────────
+;(function injectStyles() {
+  const s = document.createElement('style');
+  s.textContent = `
+    .label   { display:block; font-size:.7rem; font-weight:600; text-transform:uppercase; letter-spacing:.05em; color:#9ca3af; margin-bottom:2px; }
+    .val     { font-size:.9rem; color:#1f2937; }
+    .btn     { display:inline-flex; align-items:center; padding:8px 14px; border-radius:8px; font-size:.85rem; font-weight:500; cursor:pointer; transition:all .15s; }
+    .btn-sm  { display:inline-flex; align-items:center; padding:5px 12px; border-radius:6px; font-size:.78rem; font-weight:500; cursor:pointer; transition:all .15s; }
+  `;
+  document.head.appendChild(s);
+})();
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Boot
+// ─────────────────────────────────────────────────────────────────────────────
+
+document.addEventListener('DOMContentLoaded', () => App.init());
+document.getElementById('modal-overlay').addEventListener('click', function(e) {
+  if (e.target === this) App.closeModal();
+});
+</script>
+</body>
+</html>
